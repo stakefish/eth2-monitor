@@ -4,7 +4,7 @@ go 1.26.9
 
 require (
 	github.com/OffchainLabs/go-bitfield v0.0.0-20251031151322-f427d04d8506
-	github.com/attestantio/go-eth2-client v0.30.1
+	github.com/attestantio/go-eth2-client v0.30.4
 	github.com/mattn/go-isatty v0.0.20
 	github.com/pkg/errors v0.9.1
 	github.com/prometheus/client_golang v1.16.0
