@@ -8,7 +8,7 @@ Ethereum 2.0 validator performance monitor built by stakefish. Tracks attestatio
 
 - **Language:** Go 1.26 (go.mod: 1.26.9; `.tool-versions`: 1.26.9; CI: `'1.26.9'` in `golangci-lint.yml`, `1.26.x` in `main.yml`)
 - **CLI Framework:** Cobra (`github.com/spf13/cobra`)
-- **Beacon Chain Client:** `github.com/attestantio/go-eth2-client` v0.30.1 — redirected via `replace` directive in `go.mod` to `github.com/stakefish/go-eth2-client@feat/caplin-support-0.30.1` (v0.30.1 + `multi` failing over on per-request timeouts + the Caplin JSON-tolerance patch). Imports stay as `github.com/attestantio/go-eth2-client/...`; the fork keeps the upstream module path. `beaconchain.New` wraps one instrumented `http` client per endpoint in a `multi` client, so requests fail over between endpoints and the head event stream follows the primary. Upstream v0.30.1 already parses Caplin's block JSON natively (`internal/beaconchain/caplin_parse_test.go` guards it), so only the `multi` patch still needs the fork: without it `TestNew_FailsOverWhenPrimaryStalls` fails. Drop the replace directive once upstream absorbs that patch.
+- **Beacon Chain Client:** `github.com/attestantio/go-eth2-client` v0.30.4 (upstream). The earlier `replace` to the stakefish fork for native Caplin JSON tolerance is gone since upstream absorbed the fix; `internal/beaconchain/caplin_parse_test.go` guards it. `beaconchain.New` wraps one instrumented `http` client per endpoint in a `multi` client, so requests fail over between endpoints when one errors and the head event stream follows the primary. A request that times out is returned without failover: upstream `multi` does not deactivate an endpoint on `context.DeadlineExceeded`.
 - **Logging:** zerolog (`github.com/rs/zerolog`)
 - **Metrics:** Prometheus (`github.com/prometheus/client_golang`)
 - **Error Wrapping:** `github.com/pkg/errors`
@@ -163,7 +163,7 @@ timeout 600 bin/eth2-monitor monitor --replay-epoch $((N/32)) --mev-relays relay
 ## CLI Flags
 
 **Global:**
-- `--beacon-chain-api` (default: `localhost:3500`) -- Beacon Chain REST API; repeat the flag or comma-separate to add failover endpoints, tried in order (`multi` deactivates an endpoint that errors or stalls past 60 s and moves to the next; per-endpoint state is exported as `consensusclient_multi_connection_state`)
+- `--beacon-chain-api` (default: `localhost:3500`) -- Beacon Chain REST API; repeat the flag or comma-separate to add failover endpoints, tried in order (`multi` deactivates an endpoint that errors and moves to the next; a request that hits the 60 s timeout is returned without failover; per-endpoint state is exported as `consensusclient_multi_connection_state`)
 - `--metrics-port` (default: `1337`) -- Prometheus metrics port
 - `--log-level` / `-l` (default: `info`)
 - `--slack-url` / `--slack-username` -- Slack webhook notifications
