@@ -53,11 +53,12 @@ type prometheusPresenter struct{}
 func (prometheusPresenter) Presenter() string { return "prometheus" }
 
 // New builds a BeaconChain over one or more beacon API endpoints, tried
-// in order. A request that errors or stalls past timeout on the current
-// endpoint is retried on the next one, and the head event stream follows
-// whichever endpoint is primary. Endpoints that are unreachable when New
-// runs are retried in the background rather than failing New, so the
-// process starts cleanly even if the network path is not up yet.
+// in order. A request that errors on the current endpoint is retried on
+// the next one; a request that times out is returned to the caller
+// without failover. The head event stream follows whichever endpoint is
+// primary. Endpoints that are unreachable when New runs are retried in
+// the background rather than failing New, so the process starts cleanly
+// even if the network path is not up yet.
 func New(ctx context.Context, addresses []string, timeout time.Duration, m *RequestMetrics) (*BeaconChain, error) {
 	if len(addresses) == 0 {
 		return nil, errors.New("no beacon chain API address configured")
