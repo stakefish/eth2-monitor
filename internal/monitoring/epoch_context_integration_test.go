@@ -225,7 +225,7 @@ func TestListEpochBlocks_CtxCancelStopsBackoff(t *testing.T) {
 	_, err := bc.GetBlock(ctx, phase0.Slot(canonical))
 	elapsed := time.Since(start)
 
-	// fetchBlockWithRetries returns either ctx.Err() or the underlying
+	// fetchWithRetries returns either ctx.Err() or the underlying
 	// HTTP error wrapping ctx.Canceled. Either is acceptable; what
 	// matters is the elapsed-time bound.
 	if err == nil {

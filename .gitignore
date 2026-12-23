@@ -159,3 +159,6 @@ test-env/.env
 # binary here; the tool is meant to be run via `go run ./tools/fixturegen`
 # or `make refresh-fixtures`, never built into the source tree.
 /fixturegen
+
+# fixturegen's staging area; only an interrupted capture leaves it behind
+/internal/beaconchain/testdata/.capturing/

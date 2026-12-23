@@ -5,6 +5,8 @@ import (
 
 	"github.com/OffchainLabs/go-bitfield"
 	v1 "github.com/attestantio/go-eth2-client/api/v1"
+	"github.com/stakefish/eth2-monitor/internal/beaconchain"
+
 	"github.com/attestantio/go-eth2-client/spec/electra"
 	"github.com/attestantio/go-eth2-client/spec/phase0"
 	"github.com/prometheus/client_golang/prometheus"
@@ -98,7 +100,7 @@ func TestProcessAttestationsDedupsAcrossCalls(t *testing.T) {
 			},
 		},
 	}
-	epochBlocks := map[phase0.Slot]*electra.SignedBeaconBlock{inclusionSlot: block}
+	epochBlocks := map[phase0.Slot]*beaconchain.Block{inclusionSlot: {SignedBeaconBlock: block}}
 
 	committeeLookup := map[phase0.Slot]map[phase0.CommitteeIndex]*CommitteeInfo{
 		attestedSlot: {
@@ -205,7 +207,7 @@ func TestProcessAttestationsHonorsUntrackedCommitteeOffsets(t *testing.T) {
 			},
 		},
 	}
-	epochBlocks := map[phase0.Slot]*electra.SignedBeaconBlock{inclusionSlot: block}
+	epochBlocks := map[phase0.Slot]*beaconchain.Block{inclusionSlot: {SignedBeaconBlock: block}}
 
 	// committeeLookup has ALL three committees with Length=4; only committee 2
 	// has a tracked validator entry.
@@ -269,7 +271,7 @@ func TestProcessAttestationsSkipsAttestationWithUnknownCommittee(t *testing.T) {
 			},
 		},
 	}
-	epochBlocks := map[phase0.Slot]*electra.SignedBeaconBlock{inclusionSlot: block}
+	epochBlocks := map[phase0.Slot]*beaconchain.Block{inclusionSlot: {SignedBeaconBlock: block}}
 
 	// Only committee 0 is known; committee 1 (also referenced in the
 	// attestation) has no entry. The whole attestation must be skipped.
@@ -371,7 +373,7 @@ func TestProcessAttestationsLookaheadDoesNotMaskAttestation(t *testing.T) {
 			},
 		},
 	}
-	epochBlocks := map[phase0.Slot]*electra.SignedBeaconBlock{inclusionSlot: block}
+	epochBlocks := map[phase0.Slot]*beaconchain.Block{inclusionSlot: {SignedBeaconBlock: block}}
 
 	committeeLookup := map[phase0.Slot]map[phase0.CommitteeIndex]*CommitteeInfo{
 		attestedSlot: {
@@ -458,7 +460,7 @@ func TestProcessAttestationsSkipsDistanceMetricForPreScanInclusion(t *testing.T)
 			},
 		},
 	}
-	epochBlocks := map[phase0.Slot]*electra.SignedBeaconBlock{inclusionSlot: block}
+	epochBlocks := map[phase0.Slot]*beaconchain.Block{inclusionSlot: {SignedBeaconBlock: block}}
 
 	committeeLookup := map[phase0.Slot]map[phase0.CommitteeIndex]*CommitteeInfo{
 		attestedSlot: {
@@ -543,7 +545,7 @@ func TestProcessAttestationsSkipsNilAttestationEntry(t *testing.T) {
 			},
 		},
 	}
-	epochBlocks := map[phase0.Slot]*electra.SignedBeaconBlock{32: block}
+	epochBlocks := map[phase0.Slot]*beaconchain.Block{32: {SignedBeaconBlock: block}}
 	m := NewMonitorMetrics(prometheus.NewRegistry())
 
 	defer func() {
@@ -589,7 +591,7 @@ func TestProcessAttestationsSkipsNilMessageOrBody(t *testing.T) {
 					t.Fatalf("processAttestations panicked on %s: %v", tc.name, r)
 				}
 			}()
-			epochBlocks := map[phase0.Slot]*electra.SignedBeaconBlock{32: tc.block}
+			epochBlocks := map[phase0.Slot]*beaconchain.Block{32: {SignedBeaconBlock: tc.block}}
 			m := NewMonitorMetrics(prometheus.NewRegistry())
 			processAttestations(epochBlocks, nil, nil, nil, nil, m, 1)
 			// Pin the bail invariant: skipped block must not touch any
@@ -628,7 +630,7 @@ func TestProcessAttestationsSkipsNilDataAttestation(t *testing.T) {
 			Body: &electra.BeaconBlockBody{Attestations: []*electra.Attestation{att}},
 		},
 	}
-	epochBlocks := map[phase0.Slot]*electra.SignedBeaconBlock{slot: block}
+	epochBlocks := map[phase0.Slot]*beaconchain.Block{slot: {SignedBeaconBlock: block}}
 
 	unfulfilled := map[phase0.Slot]Set[phase0.ValidatorIndex]{
 		slot: NewSet(validatorIndex),
@@ -674,7 +676,7 @@ func TestProcessAttestationsSkipsMalformedAttestation(t *testing.T) {
 			},
 		},
 	}
-	epochBlocks := map[phase0.Slot]*electra.SignedBeaconBlock{slot: block}
+	epochBlocks := map[phase0.Slot]*beaconchain.Block{slot: {SignedBeaconBlock: block}}
 
 	committeeLookup := map[phase0.Slot]map[phase0.CommitteeIndex]*CommitteeInfo{
 		slot: {
@@ -728,7 +730,7 @@ func TestProcessAttestationsDedupsWithinCall(t *testing.T) {
 			},
 		},
 	}
-	epochBlocks := map[phase0.Slot]*electra.SignedBeaconBlock{inclusionSlot: block}
+	epochBlocks := map[phase0.Slot]*beaconchain.Block{inclusionSlot: {SignedBeaconBlock: block}}
 
 	committeeLookup := map[phase0.Slot]map[phase0.CommitteeIndex]*CommitteeInfo{
 		attestedSlot: {

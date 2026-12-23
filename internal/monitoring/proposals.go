@@ -7,10 +7,11 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/stakefish/eth2-monitor/internal/beaconchain"
 	"github.com/stakefish/eth2-monitor/internal/opts"
 
-	"github.com/attestantio/go-eth2-client/spec/deneb"
 	"github.com/attestantio/go-eth2-client/spec/electra"
+	"github.com/attestantio/go-eth2-client/spec/gloas"
 	"github.com/attestantio/go-eth2-client/spec/phase0"
 	"github.com/rs/zerolog/log"
 )
@@ -69,10 +70,13 @@ func isBlockEmpty(body *electra.BeaconBlockBody) bool {
 // TotalMissingBidTraces, never neither):
 //
 //   - Canonical proposal observed:    TotalCanonicalProposals++
+//
 //   - Block is empty:                 TotalProposedEmptyBlocks++,
 //     LastProposedEmptyBlockSlot.Set(slot)
+//
 //   - MEV enabled + nil ExecPayload:  TotalMissingBidTraces++ (fold into
 //     missing-bid since there's nothing to compare to)
+//
 //   - MEV enabled + no bid trace + client-default or empty extra_data:
 //     TotalVanillaBlocks++, LastVanillaBlock* gauges, Slack Report. The
 //     block was built locally; this is the common vanilla case (a locally
@@ -82,17 +86,28 @@ func isBlockEmpty(body *electra.BeaconBlockBody) bool {
 //     and states the relay-side registration: not registered anywhere
 //     (mev-boost registration broken), fee recipient differing from the
 //     registered one (local EL misconfigured), matching, or unknown.
+//
 //   - MEV enabled + no bid trace + builder tag in extra_data +
 //     RelaysComplete: TotalRelayAbsentBuilderBlocks++, Slack Report. A
 //     builder made the block but no configured relay delivered it: relay
 //     missing from --mev-relays, or a direct builder deal. Not vanilla.
+//
 //   - MEV enabled + no bid trace + builder tag + !RelaysComplete:
 //     TotalMissingBidTraces++ (log only). Most likely the failed relay
 //     delivered it; the slot cannot be classified.
+//
 //   - MEV enabled + hash mismatch:    TotalVanillaBlocks++ and
 //     TotalRelayHashMismatches++, LastVanillaBlock* gauges, Slack Report
 //     (a relay says it delivered a payload but the chain carries a
 //     different one)
+//
+//   - MEV enabled + self-built Gloas payload: TotalVanillaBlocks++,
+//     LastVanillaBlock* gauges, Slack Report. The bid says so itself; relays
+//     play no part. A Gloas payload from a builder is fine, and one that was
+//     never revealed is only an empty block.
+//
+// A block marked PayloadUnknown counts as a canonical proposal and nothing
+// else.
 //
 // The MEV outcomes are decided by classifyProposal; this function only
 // records metrics and reports.
@@ -103,7 +118,7 @@ func isBlockEmpty(body *electra.BeaconBlockBody) bool {
 // blocks carry the EL client tag and the proposer's fee recipient). For
 // SSV clusters the graffiti names the leader operator's node.
 func CheckProposal(
-	block *electra.SignedBeaconBlock,
+	block *beaconchain.Block,
 	slot phase0.Slot,
 	expectedValidator phase0.ValidatorIndex,
 	mev MEVContext,
@@ -140,6 +155,10 @@ func CheckProposal(
 
 	m.TotalCanonicalProposals.Inc()
 
+	if block.PayloadUnknown {
+		return true // logged by attachPayloads; there is no payload to judge
+	}
+
 	if isBlockEmpty(block.Message.Body) {
 		Report("⚠️ 🧱 Validator %v (%v) proposed an empty block at epoch %v and slot %v",
 			expectedValidator, pubkeyOrUnknown(pubkeys, expectedValidator), epoch, slot)
@@ -153,11 +172,20 @@ func CheckProposal(
 		who := fmt.Sprintf("Validator %v (%v)", expectedValidator, pubkeyOrUnknown(pubkeys, expectedValidator))
 		where := fmt.Sprintf("slot %v (epoch %v)", slot, epoch)
 		evidence := evidenceOf(block.Message.Body)
-		switch classifyProposal(payload, trace, mev.RelaysComplete) {
+		switch classifyProposal(block, trace, mev.RelaysComplete) {
 		case verdictMEV:
 			if opts.Monitor.PrintSuccessful {
 				Info("✅ 🧾 %s proposed optimal MEV execution block %v at slot %v, epoch %v", who, trace.BlockHash, slot, epoch)
 			}
+		case verdictBuilderBid:
+			if opts.Monitor.PrintSuccessful {
+				Info("✅ 🧾 %s proposed a block built by builder %v at slot %v, epoch %v", who, block.Bid.BuilderIndex, slot, epoch)
+			}
+		case verdictSelfBuilt:
+			m.vanillaBlock(slot, expectedValidator)
+			Report("⚠️ 🧱 %s proposed a vanilla block at %s: self-built payload, no builder bid used. %s", who, where, evidence)
+		case verdictWithheld:
+			// Reported as an empty block above.
 		case verdictHashMismatch:
 			m.vanillaBlock(slot, expectedValidator)
 			m.TotalRelayHashMismatches.Inc()
@@ -229,6 +257,9 @@ const (
 	verdictVanilla                                   // no relay delivered and extra_data is an EL client default or empty: built locally
 	verdictRelayAbsentBuilder                        // no relay delivered, extra_data carries a builder tag, every relay answered: relay missing from the list or a direct deal
 	verdictUnclassified                              // nothing to compare (no payload), or builder-tagged while a relay failed
+	verdictBuilderBid                                // Gloas: the payload of a builder's bid was revealed
+	verdictSelfBuilt                                 // Gloas: the proposer built the payload itself: vanilla
+	verdictWithheld                                  // Gloas: the payload was never revealed: an empty block, nothing to say about MEV
 )
 
 // classifyProposal is CheckProposal's outcome table as a pure function.
@@ -238,8 +269,18 @@ const (
 // vanilla rule is decided on-chain alone so a slow relay cannot hide a
 // locally built block. BuildEpochContext picks registration candidates
 // with this same function, so the rule lives here and nowhere else.
-func classifyProposal(payload *deneb.ExecutionPayload, trace *BidTrace, relaysComplete bool) proposalVerdict {
+//
+// From Gloas on the block's bid names the builder, so trace and
+// relaysComplete are not looked at.
+func classifyProposal(block *beaconchain.Block, trace *BidTrace, relaysComplete bool) proposalVerdict {
+	payload := executionPayload(block)
 	switch {
+	case block.Bid != nil && payload == nil:
+		return verdictWithheld
+	case block.Bid != nil && block.Bid.BuilderIndex == gloas.BuilderIndexSelfBuild:
+		return verdictSelfBuilt
+	case block.Bid != nil:
+		return verdictBuilderBid
 	case payload == nil:
 		return verdictUnclassified
 	case trace == nil && isClientDefaultExtraData(payload.ExtraData):

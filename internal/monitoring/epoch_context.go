@@ -10,7 +10,6 @@ import (
 	"github.com/stakefish/eth2-monitor/internal/spec"
 
 	v1 "github.com/attestantio/go-eth2-client/api/v1"
-	"github.com/attestantio/go-eth2-client/spec/electra"
 	"github.com/attestantio/go-eth2-client/spec/phase0"
 	"github.com/pkg/errors"
 	"github.com/rs/zerolog/log"
@@ -41,12 +40,13 @@ type EpochContext struct {
 	AttesterDuties           []*v1.AttesterDuty
 	CommitteeLookup          map[phase0.Slot]map[phase0.CommitteeIndex]*CommitteeInfo
 	ProposerDuties           map[phase0.Slot]phase0.ValidatorIndex
-	Blocks                   map[phase0.Slot]*electra.SignedBeaconBlock
+	Blocks                   map[phase0.Slot]*beaconchain.Block
 	MEV                      MEVContext
 }
 
 // MEVContext is the per-epoch relay state CheckProposal classifies
-// proposals against. Zero value = MEV monitoring disabled.
+// proposals against. Zero value = MEV monitoring disabled. For a Gloas epoch
+// only Enabled is set: the block's bid names the builder, so no relay is asked.
 type MEVContext struct {
 	Enabled bool
 	// RelaysComplete is true when every configured relay answered with
@@ -71,8 +71,9 @@ func (c MEVContext) trace(slot phase0.Slot) *BidTrace {
 	return nil
 }
 
-// BuildEpochContext fetches all per-epoch state in the same order as the
-// previous monolithic loop body. Returns (nil, nil) when no tracked
+// BuildEpochContext fetches all per-epoch state. Blocks come before the relay
+// sweep because they tell whether the epoch is Gloas, in which case no relay
+// is asked. Returns (nil, nil) when no tracked
 // validators are active in the epoch (caller treats as a soft skip). Returns
 // (nil, err) on hard fetch failures.
 //
@@ -80,8 +81,8 @@ func (c MEVContext) trace(slot phase0.Slot) *BidTrace {
 // results retained) to preserve the existing soft-error contract — relay
 // misbehavior never crashes the monitor.
 //
-// All five Measure(...) wrappers preserve the exact label strings used by
-// the previous code so operator log analysis is unaffected.
+// The Measure(...) label strings are part of what operators grep for; keep
+// them stable.
 func BuildEpochContext(
 	ctx context.Context,
 	beacon *beaconchain.BeaconChain,
@@ -172,10 +173,31 @@ func BuildEpochContext(
 		return nil, errors.Wrap(proposerDutiesErr, "ListProposerDuties")
 	}
 
+	var (
+		blocks    map[phase0.Slot]*beaconchain.Block
+		blocksErr error
+	)
+	Measure(func() {
+		blocks, blocksErr = ListEpochBlocks(ctx, beacon, epoch)
+	}, "ListEpochBlocks(epoch=%v)", epoch)
+	if blocksErr != nil {
+		return nil, errors.Wrap(blocksErr, "ListEpochBlocks")
+	}
+
+	var payloadsErr error
+	Measure(func() {
+		payloadsErr = attachPayloads(ctx, beacon, proposerDuties, blocks)
+	}, "AttachPayloads(epoch=%v)", epoch)
+	if payloadsErr != nil {
+		return nil, errors.Wrap(payloadsErr, "attachPayloads")
+	}
+
 	mevEnabled := len(mevRelays) > 0
+	// Relays stopped delivering payloads at the Gloas fork.
+	askRelays := mevEnabled && !isGloasEpoch(blocks, epoch)
 	var bestBids map[phase0.Slot]BidTrace
 	relaysComplete := false
-	if mevEnabled {
+	if askRelays {
 		Measure(func() {
 			var err error
 			bestBids, err = ListBestBids(ctx, 4*time.Second, mevRelays, epoch, validatorPubkeyFromIndex, proposerDuties)
@@ -190,24 +212,13 @@ func BuildEpochContext(
 		log.Debug().Uint64("epoch", uint64(epoch)).Int("count", len(bestBids)).Msg("MEV bid traces fetched")
 	}
 
-	var (
-		blocks    map[phase0.Slot]*electra.SignedBeaconBlock
-		blocksErr error
-	)
-	Measure(func() {
-		blocks, blocksErr = ListEpochBlocks(ctx, beacon, epoch)
-	}, "ListEpochBlocks(epoch=%v)", epoch)
-	if blocksErr != nil {
-		return nil, errors.Wrap(blocksErr, "ListEpochBlocks")
-	}
-
 	// Settle the relay-absent tracked proposals: re-ask every relay per
 	// slot (data APIs expose a payload 4-10 s after slot start and the
 	// cursor-paged sweep can skip a row), then fetch the mev-boost
 	// registration for the ones still classified vanilla. Runs even when
 	// the sweep was incomplete, because those candidates are still reported.
 	var registrations map[phase0.ValidatorIndex]Registration
-	if mevEnabled {
+	if askRelays {
 		relayClient := relayClient{relays: mevRelays, timeout: 4 * time.Second}
 		Measure(func() {
 			registrations = relayClient.resolveRelayAbsent(ctx, proposerDuties, blocks, bestBids, validatorPubkeyFromIndex, relaysComplete)
@@ -228,6 +239,71 @@ func BuildEpochContext(
 			Registrations:  registrations,
 		},
 	}, nil
+}
+
+// isGloasEpoch reports whether epoch is past the Gloas fork, judged by its
+// blocks. Forks activate on an epoch boundary, so any block of the epoch
+// decides; the lookahead blocks of the next epoch do not count. The node's
+// config is not consulted because it may not list the fork.
+func isGloasEpoch(blocks map[phase0.Slot]*beaconchain.Block, epoch phase0.Epoch) bool {
+	for slot, block := range blocks {
+		if spec.EpochFromSlot(slot) == epoch {
+			return block.Bid != nil
+		}
+	}
+	return false
+}
+
+// attachPayloads fetches the execution payload of every tracked Gloas
+// proposal and adds it to the block; earlier blocks already carry theirs. A
+// payload that was never revealed leaves the block without one, so
+// CheckProposal reports it as empty.
+//
+// When the node cannot tell what the payload was, the block is marked
+// PayloadUnknown so that no payload verdict is drawn from its absence. The
+// only error returned is ctx cancellation.
+func attachPayloads(
+	ctx context.Context,
+	beacon *beaconchain.BeaconChain,
+	proposerDuties map[phase0.Slot]phase0.ValidatorIndex,
+	blocks map[phase0.Slot]*beaconchain.Block,
+) error {
+	for slot, idx := range proposerDuties {
+		block := blocks[slot]
+		if block == nil || block.Bid == nil {
+			continue
+		}
+		env, err := fetchWithRetries(ctx, beacon.GetPayloadEnvelope, slot, 3)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if err == nil && env == nil && builtUpon(blocks, block.Bid.BlockHash) {
+			err = errors.New("node has no envelope although a later block builds on the payload")
+		}
+		if err != nil {
+			log.Error().Err(err).
+				Uint64("slot", uint64(slot)).
+				Uint64("validator", uint64(idx)).
+				Msg("failed to fetch execution payload envelope; payload not evaluated")
+			block.PayloadUnknown = true
+			continue
+		}
+		if env != nil {
+			block.AttachEnvelope(env)
+		}
+	}
+	return nil
+}
+
+// builtUpon reports whether one of blocks extends the execution payload with
+// the given hash, which proves that the payload was revealed.
+func builtUpon(blocks map[phase0.Slot]*beaconchain.Block, payloadHash phase0.Hash32) bool {
+	for _, block := range blocks {
+		if block.Bid != nil && block.Bid.ParentBlockHash == payloadHash {
+			return true
+		}
+	}
+	return false
 }
 
 // SlotsWithBlocks returns the count of slots in [EpochLowestSlot(e.Epoch),
@@ -347,7 +423,7 @@ func proposerDutyMap(duties []*v1.ProposerDuty) map[phase0.Slot]phase0.Validator
 // extracted so tests can inject transient errors without standing up a fake
 // beacon node. *beaconchain.BeaconChain satisfies it via its GetBlock method.
 type blockFetcher interface {
-	GetBlock(ctx context.Context, slot phase0.Slot) (*electra.SignedBeaconBlock, error)
+	GetBlock(ctx context.Context, slot phase0.Slot) (*beaconchain.Block, error)
 }
 
 // ListEpochBlocks fetches every block in [epoch.lowSlot, epoch.highSlot+4],
@@ -356,15 +432,15 @@ type blockFetcher interface {
 // logged at ERROR but treated as missed slots (rather than propagated)
 // so the orchestrator keeps the attestation-dedup invariant intact
 // across restarts.
-func ListEpochBlocks(ctx context.Context, beacon *beaconchain.BeaconChain, epoch phase0.Epoch) (map[phase0.Slot]*electra.SignedBeaconBlock, error) {
+func ListEpochBlocks(ctx context.Context, beacon *beaconchain.BeaconChain, epoch phase0.Epoch) (map[phase0.Slot]*beaconchain.Block, error) {
 	return listEpochBlocks(ctx, beacon, epoch)
 }
 
 // listEpochBlocks is the testable implementation of ListEpochBlocks,
 // parameterised on the blockFetcher interface so tests can inject
 // scripted transient/persistent errors without a fake beacon node.
-func listEpochBlocks(ctx context.Context, fetch blockFetcher, epoch phase0.Epoch) (map[phase0.Slot]*electra.SignedBeaconBlock, error) {
-	result := make(map[phase0.Slot]*electra.SignedBeaconBlock, spec.SLOTS_PER_EPOCH)
+func listEpochBlocks(ctx context.Context, fetch blockFetcher, epoch phase0.Epoch) (map[phase0.Slot]*beaconchain.Block, error) {
+	result := make(map[phase0.Slot]*beaconchain.Block, spec.SLOTS_PER_EPOCH)
 	low := spec.EpochLowestSlot(epoch)
 	high := spec.EpochHighestSlot(epoch)
 
@@ -374,7 +450,7 @@ func listEpochBlocks(ctx context.Context, fetch blockFetcher, epoch phase0.Epoch
 	lookAhead := phase0.Slot(4)
 
 	for slot := low; slot <= high+lookAhead; slot++ {
-		block, err := fetchBlockWithRetries(ctx, fetch, slot, 3)
+		block, err := fetchWithRetries(ctx, fetch.GetBlock, slot, 3)
 		if err != nil {
 			// Treat persistent fetch errors as missed slots to keep the
 			// monitor running, but log at ERROR so operators can alert on
@@ -393,18 +469,19 @@ func listEpochBlocks(ctx context.Context, fetch blockFetcher, epoch phase0.Epoch
 	return result, nil
 }
 
-// fetchBlockWithRetries calls fetch.GetBlock up to maxAttempts times,
-// backing off between failures. A nil block with a nil error is treated as
-// success (404 → genuinely missed slot) and is returned immediately.
+// fetchWithRetries calls fetch up to maxAttempts times, backing off between
+// failures. A nil result with a nil error is treated as success (404 →
+// genuinely missed slot or never-revealed payload) and is returned
+// immediately.
 //
 // Honours ctx cancellation: any sleep is short-circuited so shutdown is
 // instant rather than blocked on backoff.
-func fetchBlockWithRetries(ctx context.Context, fetch blockFetcher, slot phase0.Slot, maxAttempts int) (*electra.SignedBeaconBlock, error) {
+func fetchWithRetries[T any](ctx context.Context, fetch func(context.Context, phase0.Slot) (*T, error), slot phase0.Slot, maxAttempts int) (*T, error) {
 	var lastErr error
 	for attempt := 0; attempt < maxAttempts; attempt++ {
-		block, err := fetch.GetBlock(ctx, slot)
+		result, err := fetch(ctx, slot)
 		if err == nil {
-			return block, nil
+			return result, nil
 		}
 		lastErr = err
 		if attempt == maxAttempts-1 {

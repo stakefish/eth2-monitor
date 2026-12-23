@@ -20,18 +20,20 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/stakefish/eth2-monitor/internal/beaconchain"
 	"github.com/stakefish/eth2-monitor/internal/opts"
 
 	"github.com/attestantio/go-eth2-client/spec/deneb"
 	"github.com/attestantio/go-eth2-client/spec/electra"
+	"github.com/attestantio/go-eth2-client/spec/gloas"
 	"github.com/attestantio/go-eth2-client/spec/phase0"
 	"github.com/prometheus/client_golang/prometheus"
 )
 
 // loadCapturedBlock parses block_canonical.json into a fresh
-// *electra.SignedBeaconBlock. Returns a deep-decoded value each call
+// *beaconchain.Block, as GetBlock returns it. Deep-decoded on each call
 // so test mutations don't leak between tests via shared pointers.
-func loadCapturedBlock(t *testing.T) *electra.SignedBeaconBlock {
+func loadCapturedBlock(t *testing.T) *beaconchain.Block {
 	t.Helper()
 	body := loadBeaconFixture(t, "happy_path", "block_canonical.json")
 	var env struct {
@@ -44,7 +46,7 @@ func loadCapturedBlock(t *testing.T) *electra.SignedBeaconBlock {
 	if env.Data == nil {
 		t.Fatal("captured block has nil .data — refresh fixtures")
 	}
-	return env.Data
+	return &beaconchain.Block{SignedBeaconBlock: env.Data}
 }
 
 // emptyBodyFrom returns a copy of `body` with execution payload
@@ -132,7 +134,7 @@ func TestIsBlockEmpty_NilExecutionPayload(t *testing.T) {
 // so each subtest only spells out what it changes. epoch / validator /
 // pubkeys are stable; what varies is the block, bid map, and mevEnabled.
 type proposalCase struct {
-	block          *electra.SignedBeaconBlock
+	block          *beaconchain.Block
 	slot           phase0.Slot
 	expectedIdx    phase0.ValidatorIndex
 	bestBids       map[phase0.Slot]BidTrace
@@ -275,7 +277,7 @@ func captureSlack(t *testing.T) *[]string {
 
 // relayAbsentCase is the shared shape of the cross-check tests: MEV on,
 // every relay answered, no bid for the slot.
-func relayAbsentCase(block *electra.SignedBeaconBlock, regs map[phase0.ValidatorIndex]Registration) proposalCase {
+func relayAbsentCase(block *beaconchain.Block, regs map[phase0.ValidatorIndex]Registration) proposalCase {
 	return proposalCase{
 		block:          block,
 		slot:           block.Message.Slot,
@@ -391,23 +393,33 @@ func TestClassifyProposal(t *testing.T) {
 	same := BidTrace{BlockHash: local.BlockHash.String()}
 	upper := BidTrace{BlockHash: strings.ToUpper(local.BlockHash.String())}
 	other := BidTrace{BlockHash: "0x" + strings.Repeat("ab", 32)}
+	fromBuilder := &gloas.ExecutionPayloadBid{BuilderIndex: 30}
+	selfBuilt := &gloas.ExecutionPayloadBid{BuilderIndex: gloas.BuilderIndexSelfBuild}
 	for _, tc := range []struct {
 		name           string
+		bid            *gloas.ExecutionPayloadBid // nil before Gloas
 		payload        *deneb.ExecutionPayload
 		trace          *BidTrace
 		relaysComplete bool
 		want           proposalVerdict
 	}{
-		{"nil payload", nil, &same, true, verdictUnclassified},
-		{"trace, hash matches", local, &same, true, verdictMEV},
-		{"trace, hash matches case-insensitively", local, &upper, true, verdictMEV},
-		{"trace, hash differs", local, &other, true, verdictHashMismatch},
-		{"no trace, client default, relays complete", local, nil, true, verdictVanilla},
-		{"no trace, client default, relay failed", local, nil, false, verdictVanilla},
-		{"no trace, builder tag, relays complete", &builder, nil, true, verdictRelayAbsentBuilder},
-		{"no trace, builder tag, relay failed", &builder, nil, false, verdictUnclassified},
+		{"nil payload", nil, nil, &same, true, verdictUnclassified},
+		{"trace, hash matches", nil, local, &same, true, verdictMEV},
+		{"trace, hash matches case-insensitively", nil, local, &upper, true, verdictMEV},
+		{"trace, hash differs", nil, local, &other, true, verdictHashMismatch},
+		{"no trace, client default, relays complete", nil, local, nil, true, verdictVanilla},
+		{"no trace, client default, relay failed", nil, local, nil, false, verdictVanilla},
+		{"no trace, builder tag, relays complete", nil, &builder, nil, true, verdictRelayAbsentBuilder},
+		{"no trace, builder tag, relay failed", nil, &builder, nil, false, verdictUnclassified},
+		// Gloas: local carries a client-default extra_data and no relay
+		// delivered it, yet the bid alone decides.
+		{"gloas, builder bid", fromBuilder, local, nil, true, verdictBuilderBid},
+		{"gloas, self-built", selfBuilt, &builder, nil, true, verdictSelfBuilt},
+		{"gloas, builder payload withheld", fromBuilder, nil, nil, true, verdictWithheld},
+		{"gloas, self-built payload withheld", selfBuilt, nil, nil, true, verdictWithheld},
 	} {
-		if got := classifyProposal(tc.payload, tc.trace, tc.relaysComplete); got != tc.want {
+		block.Bid, block.Message.Body.ExecutionPayload = tc.bid, tc.payload
+		if got := classifyProposal(block, tc.trace, tc.relaysComplete); got != tc.want {
 			t.Errorf("%s: classifyProposal = %v, want %v", tc.name, got, tc.want)
 		}
 	}
@@ -544,7 +556,7 @@ func TestCheckProposal_NilMessageOrBody(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			ok, m := runCheckProposal(t, proposalCase{block: tc.block, slot: 1, expectedIdx: 42})
+			ok, m := runCheckProposal(t, proposalCase{block: &beaconchain.Block{SignedBeaconBlock: tc.block}, slot: 1, expectedIdx: 42})
 			if ok {
 				t.Errorf("%s returned true; expected false", tc.name)
 			}

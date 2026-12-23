@@ -15,10 +15,10 @@ import (
 	"sync"
 	"time"
 
+	"github.com/stakefish/eth2-monitor/internal/beaconchain"
 	"github.com/stakefish/eth2-monitor/internal/spec"
 
 	"github.com/attestantio/go-eth2-client/spec/deneb"
-	"github.com/attestantio/go-eth2-client/spec/electra"
 	"github.com/attestantio/go-eth2-client/spec/phase0"
 	"github.com/rs/zerolog/log"
 	"golang.org/x/sync/errgroup"
@@ -465,7 +465,7 @@ func bestTraceFor(traces []BidTrace, slot phase0.Slot, pubkey string) (best BidT
 // validator, and no relay bid matched the slot.
 func relayAbsentProposals(
 	proposerDuties map[phase0.Slot]phase0.ValidatorIndex,
-	blocks map[phase0.Slot]*electra.SignedBeaconBlock,
+	blocks map[phase0.Slot]*beaconchain.Block,
 	bestBids map[phase0.Slot]BidTrace,
 ) map[phase0.Slot]phase0.ValidatorIndex {
 	out := make(map[phase0.Slot]phase0.ValidatorIndex)
@@ -483,7 +483,7 @@ func relayAbsentProposals(
 }
 
 // executionPayload is a nil-safe accessor for the block's execution payload.
-func executionPayload(block *electra.SignedBeaconBlock) *deneb.ExecutionPayload {
+func executionPayload(block *beaconchain.Block) *deneb.ExecutionPayload {
 	if block == nil || block.Message == nil || block.Message.Body == nil {
 		return nil
 	}
@@ -501,7 +501,7 @@ func executionPayload(block *electra.SignedBeaconBlock) *deneb.ExecutionPayload 
 func (c relayClient) resolveRelayAbsent(
 	ctx context.Context,
 	proposerDuties map[phase0.Slot]phase0.ValidatorIndex,
-	blocks map[phase0.Slot]*electra.SignedBeaconBlock,
+	blocks map[phase0.Slot]*beaconchain.Block,
 	bestBids map[phase0.Slot]BidTrace,
 	pubkeyFromIndex map[phase0.ValidatorIndex]string,
 	relaysComplete bool,
@@ -521,7 +521,7 @@ func (c relayClient) resolveRelayAbsent(
 			bestBids[slot] = trace
 			continue
 		}
-		if classifyProposal(executionPayload(blocks[slot]), nil, relaysComplete) != verdictVanilla {
+		if classifyProposal(blocks[slot], nil, relaysComplete) != verdictVanilla {
 			continue
 		}
 		if _, done := registrations[idx]; done {

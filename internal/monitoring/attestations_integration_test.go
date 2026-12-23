@@ -23,7 +23,8 @@ import (
 	"testing"
 
 	v1 "github.com/attestantio/go-eth2-client/api/v1"
-	"github.com/attestantio/go-eth2-client/spec/electra"
+	"github.com/stakefish/eth2-monitor/internal/beaconchain"
+
 	"github.com/attestantio/go-eth2-client/spec/phase0"
 	"github.com/prometheus/client_golang/prometheus"
 )
@@ -96,7 +97,7 @@ func TestProcessAttestations_AcceptsRealAttestations(t *testing.T) {
 	lookup := BuildCommitteeLookup(duties, committees, tracked)
 
 	m := NewMonitorMetrics(prometheus.NewRegistry())
-	blocks := map[phase0.Slot]*electra.SignedBeaconBlock{block.Message.Slot: block}
+	blocks := map[phase0.Slot]*beaconchain.Block{block.Message.Slot: block}
 	seen := make(map[phase0.Slot]Set[phase0.ValidatorIndex])
 	unfulfilled := make(map[phase0.Slot]Set[phase0.ValidatorIndex])
 

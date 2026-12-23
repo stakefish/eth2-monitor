@@ -5,11 +5,11 @@ import (
 	"slices"
 	"strconv"
 
+	"github.com/stakefish/eth2-monitor/internal/beaconchain"
 	"github.com/stakefish/eth2-monitor/internal/opts"
 	"github.com/stakefish/eth2-monitor/internal/spec"
 
 	v1 "github.com/attestantio/go-eth2-client/api/v1"
-	"github.com/attestantio/go-eth2-client/spec/electra"
 	"github.com/attestantio/go-eth2-client/spec/phase0"
 	"github.com/rs/zerolog/log"
 )
@@ -137,7 +137,7 @@ func PruneSeenAttestations(seen map[phase0.Slot]Set[phase0.ValidatorIndex], cuto
 // in valid Beacon API responses but are robust against malformed JSON
 // from non-conforming clients.
 func processAttestations(
-	epochBlocks map[phase0.Slot]*electra.SignedBeaconBlock,
+	epochBlocks map[phase0.Slot]*beaconchain.Block,
 	committeeLookup map[phase0.Slot]map[phase0.CommitteeIndex]*CommitteeInfo,
 	validatorPubkeyFromIndex map[phase0.ValidatorIndex]string,
 	unfulfilledAttesterDuties map[phase0.Slot]Set[phase0.ValidatorIndex],
