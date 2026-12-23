@@ -28,9 +28,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stakefish/eth2-monitor/internal/beaconchain"
 	"github.com/stakefish/eth2-monitor/internal/spec"
 
-	"github.com/attestantio/go-eth2-client/spec/electra"
 	"github.com/attestantio/go-eth2-client/spec/phase0"
 )
 
@@ -583,7 +583,7 @@ func TestResolveRelayAbsent_FillsLateBids(t *testing.T) {
 	relay.lateTraces = []BidTrace{lateTrace}
 
 	duties := map[phase0.Slot]phase0.ValidatorIndex{slotLate: idxLate, slotBid: idxBid}
-	blocks := map[phase0.Slot]*electra.SignedBeaconBlock{slotLate: late, slotBid: bid}
+	blocks := map[phase0.Slot]*beaconchain.Block{slotLate: late, slotBid: bid}
 	bids := map[phase0.Slot]BidTrace{slotBid: {Slot: uint64(slotBid), BlockHash: "0xknown"}}
 	pubkeys := map[phase0.ValidatorIndex]string{idxLate: pubkeyLate, idxBid: strings.Repeat("bb", 48)}
 
@@ -621,7 +621,7 @@ func TestResolveRelayAbsent_LooksUpOnlyVanillaCandidates(t *testing.T) {
 
 	slotAbsent, slotBid, slotNoBlock, slotMismatch, slotBuilder := phase0.Slot(100), phase0.Slot(101), phase0.Slot(102), phase0.Slot(103), phase0.Slot(104)
 	duties := map[phase0.Slot]phase0.ValidatorIndex{slotAbsent: idxAbsent, slotBid: idxBid, slotNoBlock: idxNoBlock, slotMismatch: idxMismatch, slotBuilder: idxBuilder}
-	blocks := map[phase0.Slot]*electra.SignedBeaconBlock{slotAbsent: absent, slotBid: bid, slotMismatch: mismatch, slotBuilder: builder}
+	blocks := map[phase0.Slot]*beaconchain.Block{slotAbsent: absent, slotBid: bid, slotMismatch: mismatch, slotBuilder: builder}
 	bids := map[phase0.Slot]BidTrace{slotBid: {Slot: uint64(slotBid), BlockHash: "0xdeadbeef"}}
 	pubkeys := map[phase0.ValidatorIndex]string{
 		idxAbsent:   strings.ToLower(strings.TrimPrefix(pubkey, "0x")),

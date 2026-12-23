@@ -109,6 +109,10 @@ delivered the payload that ended up on chain:
 * a relay delivered a payload whose hash differs from the chain: reported as vanilla and also counted in
   `totalRelayHashMismatches`, so the two vanilla sub-cases can be told apart on a dashboard.
 
+From the Gloas fork (ePBS) on, relays are not asked: every block commits to a bid that names its builder. A payload the
+proposer built itself is reported as vanilla, one from a builder is fine, and one that was never revealed is reported as
+an empty block. `--mev-relays` is still what turns the vanilla check on, so keep passing it.
+
 Before either relay-absent verdict the monitor re-asks every relay for that exact slot
 (`proposer_payload_delivered?slot=N`): relay data APIs expose a delivery only 4-10 seconds after slot start and
 the epoch sweep runs seconds after the epoch ends, so a trace found on the second look routes the block through

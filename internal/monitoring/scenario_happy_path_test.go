@@ -69,11 +69,10 @@ func TestScenarioHappyPath(t *testing.T) {
 	// the instrumentingTransport emits via endpointTemplate).
 	assertBeaconAPIDelta(t, rig.metrics, before, blockKey, 1)
 
-	// Sanity: the block we got back must be the expected fork. Schema
-	// drift would otherwise surface here before the monitoring path
-	// even runs, so this is a useful localised failure point.
-	if _, ok := any(block).(*electra.SignedBeaconBlock); !ok {
-		t.Errorf("GetBlock returned %T, want *electra.SignedBeaconBlock", block)
+	// Sanity: a Fulu block carries no bid; one here would send the
+	// proposal down the Gloas path.
+	if block.Bid != nil {
+		t.Errorf("Fulu block has a bid: %v", block.Bid)
 	}
 
 	// Ensure no "other"-labeled traffic leaked — this is the same

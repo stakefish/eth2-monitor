@@ -42,7 +42,7 @@ func endpointTemplate(path string) string {
 		switch segs[j-1] {
 		case "states":
 			segs[j] = "{state_id}"
-		case "blocks", "headers":
+		case "blocks", "headers", "execution_payload_envelopes":
 			segs[j] = "{block_id}"
 		case "validators":
 			// /beacon/states/{state_id}/validators is itself a valid endpoint

@@ -12,14 +12,19 @@
 // so the test fixture set ends up densely populated with real blocks
 // rather than holding just one anchor block per scenario.
 //
+// From the Gloas fork on, every block is stored with the response of its
+// payload envelope (envelope_<slot>.json, a 404 body when the payload was
+// withheld).
+//
 // One invocation captures one scenario, selected by `--scenario=<name>`:
 //
 //	_shared              - go-eth2-client startup probes + SSE excerpt
-//	happy_path           - first canonical head observed; full epoch context
+//	happy_path           - first non-empty canonical head; full epoch context
 //	missed_proposal      - detected via slot gap in head stream; 404 envelope
 //	                       captured for the missed slot
 //	empty_block          - first head whose block has no execution-payload
-//	                       value (no EL txns, no blobs, no exec requests)
+//	                       value (no EL txns, no blobs, no exec requests);
+//	                       on Gloas also a payload that was never revealed
 //	delayed_attestation  - first head whose block carries an attestation
 //	                       with raw distance > 3
 //	cross_epoch_attestation - first head whose block carries any
@@ -45,6 +50,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -59,9 +65,10 @@ const (
 	requestTimeout   = 30 * time.Second
 	slotsPerEpoch    = 32
 	beaconRoot       = "internal/beaconchain/testdata/beacon"
+	stagingRoot      = "internal/beaconchain/testdata/.capturing" // outside beaconRoot, which the tests embed; gitignored
 	defaultChain     = "hoodi"
 	maxFixtureBytes  = 1 << 20 // 1 MiB safety cap
-	generatorVersion = "3"     // bumped: layout = scenario subdirs, capture flow = head-stream
+	generatorVersion = "4"     // bumped: Gloas payload envelopes, scenario dirs replaced as a whole
 	sharedScenario   = "_shared"
 	mevScenario      = "mev"
 
@@ -137,7 +144,7 @@ type beaconScenario struct {
 var beaconScenarios = map[string]beaconScenario{
 	"happy_path": {
 		name:      "happy_path",
-		predicate: matchAnyCanonical,
+		predicate: matchNonEmptyBlock,
 	},
 	"missed_proposal": {
 		name:      "missed_proposal",
@@ -275,10 +282,18 @@ func runShared(ctx context.Context, base string) error {
 // captures the surrounding epoch context, runs scenario-specific extras,
 // and writes meta.json.
 func runBeaconScenario(ctx context.Context, base string, bs beaconScenario) error {
-	outDir := filepath.Join(scenarioRoot(), bs.name)
+	// Capture into a staging directory and replace the scenario only on
+	// success: a failed run keeps the old fixtures, and a successful one
+	// leaves no files from an older capture (possibly an older fork) behind.
+	finalDir := filepath.Join(scenarioRoot(), bs.name)
+	outDir := filepath.Join(stagingRoot, chainName, bs.name)
+	if err := os.RemoveAll(outDir); err != nil {
+		return err
+	}
 	if err := os.MkdirAll(outDir, 0o755); err != nil {
 		return fmt.Errorf("mkdir %s: %w", outDir, err)
 	}
+	defer func() { _ = os.RemoveAll(outDir) }()
 
 	st := &scenarioState{
 		outDir: outDir,
@@ -394,16 +409,42 @@ func runBeaconScenario(ctx context.Context, base string, bs beaconScenario) erro
 			if err := writeMeta(filepath.Join(outDir, "meta.json"), scenMeta); err != nil {
 				return err
 			}
-			fmt.Println("fixturegen: done")
+			if err := replaceDir(outDir, finalDir); err != nil {
+				return err
+			}
+			fmt.Printf("fixturegen: done, replaced %s\n", finalDir)
 			return nil
 		}
 	}
+}
+
+// replaceDir moves src to dst. What dst held before is set aside first and
+// only deleted once src is in place, so a failed swap puts it back.
+func replaceDir(src, dst string) error {
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		return err
+	}
+	old := src + ".old"
+	hadOld := true
+	if err := os.Rename(dst, old); errors.Is(err, fs.ErrNotExist) {
+		hadOld = false
+	} else if err != nil {
+		return err
+	}
+	if err := os.Rename(src, dst); err != nil {
+		if hadOld {
+			err = errors.Join(err, os.Rename(old, dst))
+		}
+		return err
+	}
+	return os.RemoveAll(old)
 }
 
 // fetchAndRecordBlock fetches /eth/v2/beacon/blocks/<slot>, writes the
 // body to outDir/block_<slot>.json, and returns the body + parsed
 // shallow view. Retries once after a short pause if the first fetch
 // returns a non-200 (head announcements can outpace block availability).
+// A Gloas block also gets its payload envelope recorded.
 func fetchAndRecordBlock(ctx context.Context, base, outDir string, slot uint64) ([]byte, *blockShallow, error) {
 	path := fmt.Sprintf("/eth/v2/beacon/blocks/%d", slot)
 	fname := fmt.Sprintf("block_%d.json", slot)
@@ -425,6 +466,12 @@ func fetchAndRecordBlock(ctx context.Context, base, outDir string, slot uint64) 
 	if err != nil {
 		fmt.Printf("fixturegen: WARN parse slot=%d: %v\n", slot, err)
 		return body, nil, err
+	}
+	if b.IsGloas {
+		if err := captureEnvelope(ctx, base, outDir, b); err != nil {
+			fmt.Printf("fixturegen: WARN envelope slot=%d: %v\n", slot, err)
+			return body, nil, err
+		}
 	}
 	return body, b, nil
 }
@@ -459,11 +506,11 @@ func captureEpochContext(ctx context.Context, base, outDir string, testEpoch, an
 	return finalizedEpoch, nil
 }
 
-// matchAnyCanonical matches the first canonical block we see. Used by
-// happy_path — no failure-mode predicate, just anchor on whatever
-// block lands next.
-func matchAnyCanonical(_ *scenarioState, _ uint64, _ *blockShallow, _ []byte) (bool, *meta) {
-	return true, &meta{}
+// matchNonEmptyBlock matches the first canonical block that carries
+// execution-layer value. Used by happy_path, whose test asserts that no
+// failure counter fires.
+func matchNonEmptyBlock(_ *scenarioState, _ uint64, b *blockShallow, _ []byte) (bool, *meta) {
+	return b != nil && !blockIsEmpty(b), &meta{}
 }
 
 // matchSlotGap matches when the new head's slot jumps past
@@ -570,7 +617,7 @@ func captureCrossEpochPrevBlock(ctx context.Context, base, outDir string, anchor
 	if prevSlot == 0 {
 		return fmt.Errorf("no canonical block in prev epoch %d (recent enough that the upstream should still have it)", m.PrevEpoch)
 	}
-	body, err := captureToFile(ctx, base, http.MethodGet, fmt.Sprintf("/eth/v2/beacon/blocks/%d", prevSlot), nil, outDir, fmt.Sprintf("block_%d.json", prevSlot), 200)
+	body, _, err := fetchAndRecordBlock(ctx, base, outDir, prevSlot)
 	if err != nil {
 		return fmt.Errorf("capture prev-epoch block at slot=%d: %w", prevSlot, err)
 	}
@@ -742,7 +789,20 @@ type blockShallow struct {
 	NumDeposits         int
 	NumWithdrawals      int
 	NumConsolidations   int
+	IsGloas             bool // payload fields stay zero until captureEnvelope fills them
 	Attestations        []attestationShallow
+}
+
+type shallowRequests struct {
+	Deposits       []json.RawMessage `json:"deposits"`
+	Withdrawals    []json.RawMessage `json:"withdrawals"`
+	Consolidations []json.RawMessage `json:"consolidations"`
+}
+
+func (b *blockShallow) setRequests(r *shallowRequests) {
+	b.NumDeposits = len(r.Deposits)
+	b.NumWithdrawals = len(r.Withdrawals)
+	b.NumConsolidations = len(r.Consolidations)
 }
 
 type attestationShallow struct {
@@ -759,13 +819,10 @@ func parseBlockShallow(body []byte) (*blockShallow, error) {
 					ExecutionPayload *struct {
 						Transactions []string `json:"transactions"`
 					} `json:"execution_payload"`
-					BlobKZGCommitments []string `json:"blob_kzg_commitments"`
-					ExecutionRequests  *struct {
-						Deposits       []json.RawMessage `json:"deposits"`
-						Withdrawals    []json.RawMessage `json:"withdrawals"`
-						Consolidations []json.RawMessage `json:"consolidations"`
-					} `json:"execution_requests"`
-					Attestations []struct {
+					BlobKZGCommitments []string         `json:"blob_kzg_commitments"`
+					ExecutionRequests  *shallowRequests `json:"execution_requests"`
+					PayloadBid         json.RawMessage  `json:"signed_execution_payload_bid"`
+					Attestations       []struct {
 						Data struct {
 							Slot string `json:"slot"`
 						} `json:"data"`
@@ -788,14 +845,13 @@ func parseBlockShallow(body []byte) (*blockShallow, error) {
 		ProposerIndex:       proposer,
 		HasExecutionPayload: env.Data.Message.Body.ExecutionPayload != nil,
 		NumBlobs:            len(env.Data.Message.Body.BlobKZGCommitments),
+		IsGloas:             env.Data.Message.Body.PayloadBid != nil,
 	}
 	if env.Data.Message.Body.ExecutionPayload != nil {
 		b.NumTransactions = len(env.Data.Message.Body.ExecutionPayload.Transactions)
 	}
 	if env.Data.Message.Body.ExecutionRequests != nil {
-		b.NumDeposits = len(env.Data.Message.Body.ExecutionRequests.Deposits)
-		b.NumWithdrawals = len(env.Data.Message.Body.ExecutionRequests.Withdrawals)
-		b.NumConsolidations = len(env.Data.Message.Body.ExecutionRequests.Consolidations)
+		b.setRequests(env.Data.Message.Body.ExecutionRequests)
 	}
 	for _, a := range env.Data.Message.Body.Attestations {
 		var ds uint64
@@ -807,7 +863,8 @@ func parseBlockShallow(body []byte) (*blockShallow, error) {
 
 // blockIsEmpty mirrors monitoring/proposals.go's isBlockEmpty: a block
 // is "empty" if it has no execution-layer transactions, no blobs, and
-// no post-Pectra execution requests of any kind.
+// no post-Pectra execution requests of any kind. A Gloas block qualifies
+// only after captureEnvelope has run.
 func blockIsEmpty(b *blockShallow) bool {
 	if b == nil {
 		return false

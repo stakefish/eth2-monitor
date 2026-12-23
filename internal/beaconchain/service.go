@@ -15,7 +15,6 @@ import (
 	"github.com/attestantio/go-eth2-client/api"
 	apiv1 "github.com/attestantio/go-eth2-client/api/v1"
 	eth2http "github.com/attestantio/go-eth2-client/http"
-	"github.com/attestantio/go-eth2-client/spec/electra"
 	"github.com/attestantio/go-eth2-client/spec/phase0"
 )
 
@@ -148,8 +147,10 @@ func (beacon *BeaconChain) GetValidatorIndexes(ctx context.Context, pubkeys []st
 	return result, nil
 }
 
-// Get block payload
-func (beacon *BeaconChain) GetBlock(ctx context.Context, slot phase0.Slot) (*electra.SignedBeaconBlock, error) {
+// GetBlock returns the block at slot, or (nil, nil) for a missed slot. Fulu
+// reuses the Electra block; a Gloas block is converted and has no execution
+// payload until AttachEnvelope adds it (see gloas.go).
+func (beacon *BeaconChain) GetBlock(ctx context.Context, slot phase0.Slot) (*Block, error) {
 	provider := beacon.Service().(eth2client.SignedBeaconBlockProvider)
 
 	resp, err := provider.SignedBeaconBlock(ctx, &api.SignedBeaconBlockOpts{
@@ -167,12 +168,14 @@ func (beacon *BeaconChain) GetBlock(ctx context.Context, slot phase0.Slot) (*ele
 		return nil, err
 	}
 
-	// Fulu uses the same electra.SignedBeaconBlock structure
-	if resp.Data.Fulu == nil {
-		return nil, fmt.Errorf("unsupported block version at slot %v: Fulu block not found (expected Fusaka)", slot)
+	switch {
+	case resp.Data.Fulu != nil:
+		return &Block{SignedBeaconBlock: resp.Data.Fulu}, nil
+	case resp.Data.Gloas != nil:
+		return blockFromGloas(resp.Data.Gloas)
+	default:
+		return nil, fmt.Errorf("unsupported block version %v at slot %v (expected fulu or gloas)", resp.Data.Version, slot)
 	}
-
-	return resp.Data.Fulu, nil
 }
 
 func (beacon *BeaconChain) GetProposerDuties(ctx context.Context, epoch phase0.Epoch, indices []phase0.ValidatorIndex) ([]*apiv1.ProposerDuty, error) {

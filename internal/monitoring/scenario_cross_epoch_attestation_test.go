@@ -16,7 +16,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/attestantio/go-eth2-client/spec/electra"
+	"github.com/stakefish/eth2-monitor/internal/beaconchain"
+
 	"github.com/attestantio/go-eth2-client/spec/phase0"
 )
 
@@ -88,7 +89,7 @@ func TestScenarioCrossEpochAttestation(t *testing.T) {
 	}
 	lookup := BuildCommitteeLookup(duties, committees, tracked)
 
-	blocks := map[phase0.Slot]*electra.SignedBeaconBlock{
+	blocks := map[phase0.Slot]*beaconchain.Block{
 		block.Message.Slot:     block,
 		prevBlock.Message.Slot: prevBlock,
 	}

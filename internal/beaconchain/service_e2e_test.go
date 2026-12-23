@@ -26,14 +26,13 @@ import (
 
 	eth2client "github.com/attestantio/go-eth2-client"
 	"github.com/attestantio/go-eth2-client/api"
-	"github.com/attestantio/go-eth2-client/spec/electra"
 	"github.com/attestantio/go-eth2-client/spec/phase0"
 	"github.com/rs/zerolog"
 )
 
 const (
 	e2eEnvKey      = "BEACON_CHAIN_API"
-	e2eDotenvPath  = "../test-env/.env"
+	e2eDotenvPath  = "../../test-env/.env"
 	e2eReqTimeout  = 30 * time.Second
 	e2eTestTimeout = 2 * time.Minute
 )
@@ -262,7 +261,7 @@ func TestBeaconChain_E2E(t *testing.T) {
 		// slots are normal (especially on testnets); only fail if no block
 		// exists in the whole epoch.
 		var (
-			block     *electra.SignedBeaconBlock
+			block     *Block
 			foundSlot phase0.Slot
 		)
 		for slot := epochFirstSlot; slot <= epochLastSlot; slot++ {
